@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import re
@@ -24,6 +25,7 @@ from .const import (
     ONLINE_TIMEOUT_DEFAULT,
     PLATFORMS,
     SIGNAL_DEVICE_APPROVED,
+    SIGNAL_DISABLED_DEVICES_CHANGED,
     SIGNAL_HUB_STATS_UPDATE,
     SIGNAL_LAST_SEEN_UPDATE,
     SIGNAL_LAST_SEEN_UPDATE_INTERVAL_CHANGED,
@@ -51,6 +53,14 @@ _THRESHOLD_OBJECT_IDS = frozenset(oid for row in THRESHOLD_METRICS for oid in th
 _REASON_FLAGS = {WARNING_REASON_OBJECT_ID: WARNING_OBJECT_ID, ERROR_REASON_OBJECT_ID: ERROR_OBJECT_ID}
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _same_key(a, b):
+    return isinstance(a, str) and isinstance(b, str) and bool(a) and secrets.compare_digest(a, b)
+
+
+def key_fingerprint(key):
+    return hashlib.sha256(str(key or "").encode("utf-8")).hexdigest()[:8] if key else ""
 
 _MAX_PENDING_DEVICES = 50
 
@@ -165,6 +175,7 @@ class TuxdHub:
         self._threshold_parts = {}
         self.offline_alerts = {"default": "off", "devices": {}}
         self._offline = {}
+        self.disabled_devices = frozenset()
         self._started_at = time.time()
         self.last_seen_enabled = True
         self.online_sensors_enabled = True
@@ -232,31 +243,69 @@ class TuxdHub:
                 _MAX_PENDING_DEVICES, device_id,
             )
             return
+        old = self.pending_devices.get(device_id) or {}
+        own = bool(presented_key) and not _same_key(presented_key, self.pairing_key)
         entry = {
             "model": hello.get("model"),
             "sw_version": hello.get("sw_version"),
             "presented_key": presented_key,
+            "paired": not own or _same_key(hello.get("pairing_key"), self.pairing_key),
+            "conflict": bool(old.get("conflict")) or (
+                own and bool(old.get("presented_key")) and old.get("presented_key") != presented_key
+                and not _same_key(old.get("presented_key"), self.pairing_key)),
         }
-        if self.pending_devices.get(device_id) == entry:
+        if old == entry:
             return
         self.pending_devices[device_id] = entry
         await self._persist()
         self._sync_pending_issue()
         _LOGGER.info("TuxD: device %s is awaiting approval", device_id)
 
+    def pending_kind(self, device_id):
+        info = self.pending_devices.get(device_id) or {}
+        key = info.get("presented_key")
+        if not key or _same_key(key, self.pairing_key):
+            return "new"
+        if info.get("conflict") or any(_same_key(key, k) for k in self.device_keys.values()):
+            return "conflict"
+        return "own" if info.get("paired") else "unpaired"
+
+    def pending_label(self, device_id):
+        info = self.pending_devices.get(device_id) or {}
+        kind = self.pending_kind(device_id)
+        note = {
+            "own": f"connects by itself, key {key_fingerprint(info.get('presented_key'))}",
+            "conflict": "two different keys seen for this name - a new key is issued",
+            "unpaired": "did not show the pairing key - a new key is issued",
+            "new": "older agent - its new key is shown to paste",
+        }[kind]
+        return (f"{device_id} · {info.get('model') or 'unknown model'} · "
+                f"version {info.get('sw_version') or 'unknown'} · {note}")
+
     async def approve_device(self, device_id):
         await self._resync()
         if device_id not in self.pending_devices:
             return None
-        new_key = secrets.token_hex(32)
+        own = self.pending_kind(device_id) == "own"
+        new_key = self.pending_devices[device_id]["presented_key"] if own else secrets.token_hex(32)
         self.device_keys[device_id] = new_key
         self.pending_devices.pop(device_id, None)
         await self._persist()
         self._sync_pending_issue()
-        _LOGGER.info("TuxD: device %s approved and issued its own key", device_id)
+        _LOGGER.info("TuxD: device %s approved%s", device_id, " with its own key" if own else " and issued a key")
         self._notify_stats_changed()
         async_dispatcher_send(self.hass, SIGNAL_DEVICE_APPROVED, device_id)
-        return new_key
+        return "" if own else new_key
+
+    async def approve_devices(self, device_ids):
+        issued, joined = {}, []
+        for device_id in device_ids or []:
+            key = await self.approve_device(device_id)
+            if key:
+                issued[device_id] = key
+            elif key == "":
+                joined.append(device_id)
+        return issued, joined
 
     async def trust_device_key(self, device_id):
         await self._resync()
@@ -848,6 +897,8 @@ class TuxdHub:
 
     async def _send_staggered(self, topic_suffix, payload="PRESS"):
         for device_id in list(self.devices.keys()):
+            if device_id in self.disabled_devices:
+                continue
             self.send_command(device_id, f"tuxd/{device_id}/{topic_suffix}/set", payload)
             await asyncio.sleep(self._FLEET_COMMAND_STAGGER_SECONDS)
 
@@ -982,11 +1033,26 @@ class TuxdHub:
     def offline_since(self, device_id):
         return self._offline.get(device_id, 0.0)
 
+    def refresh_disabled(self):
+        disabled = frozenset(
+            identifier
+            for device in dr.async_entries_for_config_entry(dr.async_get(self.hass), self.entry.entry_id)
+            if device.disabled_by is not None
+            for domain, identifier in device.identifiers
+            if domain == DOMAIN
+        )
+        if disabled == self.disabled_devices:
+            return
+        self.disabled_devices = disabled
+        self.refresh_offline()
+        self._notify_stats_changed()
+        async_dispatcher_send(self.hass, SIGNAL_DISABLED_DEVICES_CHANGED)
+
     def refresh_offline(self, *_args):
         now = time.time()
         current = {}
         for device_id in self.device_keys:
-            if device_id in self.devices:
+            if device_id in self.devices or device_id in self.disabled_devices:
                 continue
             last = self.device_last_seen.get(device_id)
             base = last.timestamp() if last else self._started_at
@@ -1002,6 +1068,11 @@ class TuxdHub:
     def _dispatch_problem_entities(self, device_id):
         for object_id in (ERROR_OBJECT_ID, ERROR_REASON_OBJECT_ID, WARNING_OBJECT_ID, WARNING_REASON_OBJECT_ID):
             async_dispatcher_send(self.hass, SIGNAL_STATE_UPDATE.format(unique_id=f"{device_id}_{object_id}"))
+
+    async def set_pairing_key(self, key):
+        await self._resync()
+        self.pairing_key = str(key)
+        await self._persist()
 
     async def set_offline_alerts(self, default, devices):
         self.offline_alerts = _clean_offline_alerts({"default": default, "devices": devices})

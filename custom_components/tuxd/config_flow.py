@@ -6,8 +6,34 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import selector
+from homeassistant.helpers.storage import Store
 
 from .const import ALERT_CATEGORIES, DOMAIN, OFFLINE_LEVELS
+
+
+def _ha_url(hass):
+    try:
+        from homeassistant.helpers.network import get_url
+        return get_url(hass, allow_ip=True, prefer_external=False)
+    except Exception:
+        return "https://HOME-ASSISTANT-ADDRESS:8123"
+
+
+def setup_snippet(hass, pairing_key):
+    return (f'```yaml\nhome-assistant:\n  url: "{_ha_url(hass)}"\n'
+            f'  pairing_key: "{pairing_key}"\n```')
+
+
+def approval_summary(issued, joined=()):
+    parts = []
+    if joined:
+        parts.append("Approved - these connect by themselves within a few seconds, nothing to paste:\n\n"
+                     + "\n".join(f"- **{d}**" for d in joined))
+    if issued:
+        parts.append("Paste each key into that agent's tuxd.conf (it picks the change up by itself). "
+                     "Shown only once:\n\n" + "\n\n".join(
+                         f'**{d}**\n```yaml\nhome-assistant:\n  api_key: "{k}"\n```' for d, k in issued.items()))
+    return "\n\n".join(parts) or "Nothing was changed."
 
 
 class TuxdConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -24,13 +50,23 @@ class TuxdConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="user",
             data_schema=vol.Schema({}),
-            description_placeholders={"pairing_key": self._pairing_key},
+            description_placeholders={"pairing_key": self._pairing_key,
+                                      "snippet": setup_snippet(self.hass, self._pairing_key)},
         )
 
     async def async_step_reconfigure(self, user_input=None):
         entry = self._get_reconfigure_entry()
 
         if user_input is not None:
+            hub = self.hass.data.get(DOMAIN, {}).get(entry.entry_id)
+            if hub is not None:
+                await hub.set_pairing_key(self._pairing_key)
+            else:
+                store = Store(self.hass, 1, f"{DOMAIN}_{entry.entry_id}")
+                stored = await store.async_load()
+                if stored is not None:
+                    stored["pairing_key"] = self._pairing_key
+                    await store.async_save(stored)
             new_data = dict(entry.data)
             new_data["pairing_key"] = self._pairing_key
             self.hass.config_entries.async_update_entry(entry, data=new_data)
@@ -40,7 +76,8 @@ class TuxdConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="reconfigure",
             data_schema=vol.Schema({}),
-            description_placeholders={"pairing_key": self._pairing_key},
+            description_placeholders={"pairing_key": self._pairing_key,
+                                      "snippet": setup_snippet(self.hass, self._pairing_key)},
         )
 
     @staticmethod
@@ -57,10 +94,7 @@ class TuxdOptionsFlow(config_entries.OptionsFlow):
         hub = self._hub()
 
         if not hub.pending_devices and not hub.device_keys:
-            return self.async_show_form(
-                step_id="no_pending", data_schema=vol.Schema({}),
-                description_placeholders={"pairing_key": hub.pairing_key},
-            )
+            return await self.async_step_no_pending()
 
         menu_options = []
         if hub.pending_devices:
@@ -84,59 +118,59 @@ class TuxdOptionsFlow(config_entries.OptionsFlow):
             menu_options=menu_options,
             description_placeholders={
                 "pairing_key": hub.pairing_key,
+                "snippet": setup_snippet(self.hass, hub.pairing_key),
+                "status": self._status(hub),
                 "pending_summary": self._pending_summary(hub),
             },
         )
 
-    def _pending_summary(self, hub):
+    @staticmethod
+    def _status(hub):
+        approved = len(hub.device_keys)
+        connected = sum(1 for d in hub.devices if d in hub.device_keys)
+        disabled = sum(1 for d in hub.device_keys if d in hub.disabled_devices)
+        text = f"**{approved}** approved agent(s), **{connected}** connected now"
+        return text + (f", {disabled} disabled in Home Assistant" if disabled else "") + "."
+
+    @staticmethod
+    def _pending_summary(hub):
         if not hub.pending_devices:
-            return "No new devices are currently awaiting approval."
-        lines = [
-            f"- **{device_id}** (model: {info.get('model') or 'unknown'}, "
-            f"version: {info.get('sw_version') or 'unknown'})"
-            for device_id, info in hub.pending_devices.items()
-        ]
-        return "New devices awaiting approval:\n" + "\n".join(lines)
+            return "No new agents are waiting for approval."
+        lines = [f"- {hub.pending_label(device_id)}" for device_id in sorted(hub.pending_devices)]
+        return "**Waiting for approval** (Review new devices):\n" + "\n".join(lines)
 
 
-    async def async_step_pending(self, user_input=None):
+    async def async_step_pending(self, user_input=None, errors=None):
         hub = self._hub()
 
         if user_input is not None:
-            issued = {}
-            for device_id in user_input.get("approve") or []:
-                new_key = await hub.approve_device(device_id)
-                if new_key:
-                    issued[device_id] = new_key
+            approve = list(user_input.get("approve") or [])
+            reject = [d for d in user_input.get("reject") or [] if d not in approve]
+            if not approve and not reject and not user_input.get("trust"):
+                return await self.async_step_pending(errors={"base": "nothing_selected"})
+            issued, joined = await hub.approve_devices(approve)
             for device_id in user_input.get("trust") or []:
-                await hub.trust_device_key(device_id)
-            for device_id in user_input.get("reject") or []:
+                if await hub.trust_device_key(device_id):
+                    joined.append(device_id)
+            for device_id in reject:
                 await hub.reject_device(device_id)
-            if issued:
-                return await self.async_step_issued(issued=issued)
+            if issued or joined:
+                return await self.async_step_issued(issued=issued, joined=joined)
             return self.async_create_entry(title="", data={})
 
         pending = hub.pending_devices
         if not pending:
             return self.async_create_entry(title="", data={})
 
-        choices = {
-            device_id: f"{device_id} (model: {info.get('model') or 'unknown'}, "
-                       f"version: {info.get('sw_version') or 'unknown'})"
-            for device_id, info in pending.items()
-        }
-        trust_choices = {
-            device_id: choices[device_id]
-            for device_id, info in pending.items()
-            if info.get("presented_key") and info["presented_key"] != hub.pairing_key
-        }
+        choices = {device_id: hub.pending_label(device_id) for device_id in sorted(pending)}
+        trust_choices = {d: choices[d] for d in choices if hub.pending_kind(d) == "unpaired"}
         fields = {vol.Optional("approve", default=[]): cv.multi_select(choices)}
         if trust_choices:
             fields[vol.Optional("trust", default=[])] = cv.multi_select(trust_choices)
         fields[vol.Optional("reject", default=[])] = cv.multi_select(choices)
 
         return self.async_show_form(
-            step_id="pending", data_schema=vol.Schema(fields),
+            step_id="pending", data_schema=vol.Schema(fields), errors=errors or {},
             description_placeholders={"pairing_key": hub.pairing_key},
         )
 
@@ -455,17 +489,17 @@ class TuxdOptionsFlow(config_entries.OptionsFlow):
         hub = self._hub()
         return self.async_show_form(
             step_id="no_pending", data_schema=vol.Schema({}),
-            description_placeholders={"pairing_key": hub.pairing_key},
+            description_placeholders={"pairing_key": hub.pairing_key,
+                                      "snippet": setup_snippet(self.hass, hub.pairing_key)},
         )
 
-    async def async_step_issued(self, user_input=None, issued=None):
+    async def async_step_issued(self, user_input=None, issued=None, joined=None):
         if issued is not None:
-            self._issued = issued
+            self._issued = (issued, list(joined or []))
         if user_input is not None:
             return self.async_create_entry(title="", data={})
-        lines = "\n".join(f"- **{d}**: `{k}`" for d, k in self._issued.items())
         return self.async_show_form(
             step_id="issued",
             data_schema=vol.Schema({}),
-            description_placeholders={"keys": lines},
+            description_placeholders={"summary": approval_summary(*self._issued)},
         )

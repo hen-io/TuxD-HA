@@ -46,6 +46,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry_type=DeviceEntryType.SERVICE,
     )
 
+    @callback
+    def _check_disabled(_event):
+        hub.refresh_disabled()
+
+    hub.refresh_disabled()
+    entry.async_on_unload(hass.bus.async_listen(dr.EVENT_DEVICE_REGISTRY_UPDATED, _check_disabled))
+
     view = hass.data.get(_VIEW_KEY)
     if view is None:
         view = TuxdWebSocketView(hub)

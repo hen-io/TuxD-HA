@@ -9,6 +9,7 @@ from .const import (
     DOMAIN,
     HUB_IDENTIFIER,
     SIGNAL_DEVICE_APPROVED,
+    SIGNAL_DISABLED_DEVICES_CHANGED,
     SIGNAL_LAST_SEEN_UPDATE,
     SIGNAL_ONLINE_SENSORS_ENABLED_CHANGED,
     SIGNAL_ONLINE_TIMEOUT_CHANGED,
@@ -28,7 +29,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
 
     @callback
     def _add_online(device_id):
-        if not hub.online_sensors_enabled:
+        if not hub.online_sensors_enabled or device_id in hub.disabled_devices:
             return
         if device_id in added:
             return
@@ -44,16 +45,14 @@ async def async_setup_entry(hass, entry, async_add_entities):
             ent_reg.async_remove(entity_id)
 
     @callback
-    def _on_online_sensors_enabled_changed():
-        if hub.online_sensors_enabled:
-            for device_id in list(hub.device_keys):
+    def _sync_online():
+        for device_id in set(hub.device_keys) | added:
+            if hub.online_sensors_enabled and device_id in hub.device_keys and device_id not in hub.disabled_devices:
                 _add_online(device_id)
-        else:
-            for device_id in list(added):
+            else:
                 _remove_online(device_id)
 
-    for device_id in list(hub.device_keys):
-        _add_online(device_id)
+    _sync_online()
 
     async_add_entities([TuxdFleetErrorBinarySensor(hub), TuxdFleetWarningBinarySensor(hub)])
 
@@ -61,8 +60,9 @@ async def async_setup_entry(hass, entry, async_add_entities):
         async_dispatcher_connect(hass, SIGNAL_DEVICE_APPROVED, _add_online)
     )
     entry.async_on_unload(
-        async_dispatcher_connect(hass, SIGNAL_ONLINE_SENSORS_ENABLED_CHANGED, _on_online_sensors_enabled_changed)
+        async_dispatcher_connect(hass, SIGNAL_ONLINE_SENSORS_ENABLED_CHANGED, _sync_online)
     )
+    entry.async_on_unload(async_dispatcher_connect(hass, SIGNAL_DISABLED_DEVICES_CHANGED, _sync_online))
 
 
 class TuxdBinarySensor(TuxdEntity, BinarySensorEntity):

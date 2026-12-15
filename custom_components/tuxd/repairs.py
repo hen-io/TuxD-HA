@@ -4,6 +4,7 @@ from homeassistant.components.repairs import RepairsFlow
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import config_validation as cv
 
+from .config_flow import approval_summary
 from .const import DOMAIN
 
 
@@ -16,39 +17,31 @@ class TuxdPendingDevicesRepairFlow(RepairsFlow):
         hub = self.hass.data[DOMAIN][self.data["entry_id"]]
 
         if user_input is not None:
-            issued = {}
-            for device_id in user_input.get("approve") or []:
-                new_key = await hub.approve_device(device_id)
-                if new_key:
-                    issued[device_id] = new_key
+            approve = list(user_input.get("approve") or [])
+            issued, joined = await hub.approve_devices(approve)
             for device_id in user_input.get("reject") or []:
-                await hub.reject_device(device_id)
-            if issued:
-                return await self.async_step_issued(issued=issued)
+                if device_id not in approve:
+                    await hub.reject_device(device_id)
+            if issued or joined:
+                return await self.async_step_issued(issued=issued, joined=joined)
             return self.async_create_entry(data={})
 
-        pending = hub.pending_devices
-        choices = {
-            device_id: f"{device_id} (model: {info.get('model') or 'unknown'}, "
-                       f"version: {info.get('sw_version') or 'unknown'})"
-            for device_id, info in pending.items()
-        }
+        choices = {device_id: hub.pending_label(device_id) for device_id in sorted(hub.pending_devices)}
         schema = vol.Schema({
             vol.Optional("approve", default=[]): cv.multi_select(choices),
             vol.Optional("reject", default=[]): cv.multi_select(choices),
         })
         return self.async_show_form(step_id="confirm", data_schema=schema)
 
-    async def async_step_issued(self, user_input=None, issued=None):
+    async def async_step_issued(self, user_input=None, issued=None, joined=None):
         if issued is not None:
-            self._issued = issued
+            self._issued = (issued, list(joined or []))
         if user_input is not None:
             return self.async_create_entry(data={})
-        lines = "\n".join(f"- **{d}**: `{k}`" for d, k in self._issued.items())
         return self.async_show_form(
             step_id="issued",
             data_schema=vol.Schema({}),
-            description_placeholders={"keys": lines},
+            description_placeholders={"summary": approval_summary(*self._issued)},
         )
 
 

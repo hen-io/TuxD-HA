@@ -9,6 +9,7 @@ from .const import (
     DOMAIN,
     HUB_IDENTIFIER,
     SIGNAL_DEVICE_APPROVED,
+    SIGNAL_DISABLED_DEVICES_CHANGED,
     SIGNAL_HUB_STATS_UPDATE,
     SIGNAL_LAST_SEEN_UPDATE,
     SIGNAL_LAST_SEEN_ENABLED_CHANGED,
@@ -17,7 +18,7 @@ from .const import (
 )
 from .entity import TuxdEntity, async_setup_dynamic_platform
 from .const import ERROR_REASON_OBJECT_ID, WARNING_REASON_OBJECT_ID
-from .fleet import FleetProblemsMixin, host_reason, reason_text
+from .fleet import FleetProblemsMixin, enabled_devices, enabled_entities, host_reason, reason_text
 from .update import TuxdUpdate
 
 _DOMAIN_KEY = "sensor"
@@ -48,7 +49,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
 
     @callback
     def _add_last_seen(device_id):
-        if not hub.last_seen_enabled:
+        if not hub.last_seen_enabled or device_id in hub.disabled_devices:
             return
         if device_id in added:
             return
@@ -64,23 +65,22 @@ async def async_setup_entry(hass, entry, async_add_entities):
             ent_reg.async_remove(entity_id)
 
     @callback
-    def _on_last_seen_enabled_changed():
-        if hub.last_seen_enabled:
-            for device_id in list(hub.device_keys.keys()):
+    def _sync_last_seen():
+        for device_id in set(hub.device_keys) | added:
+            if hub.last_seen_enabled and device_id in hub.device_keys and device_id not in hub.disabled_devices:
                 _add_last_seen(device_id)
-        else:
-            for device_id in list(added):
+            else:
                 _remove_last_seen(device_id)
 
-    for device_id in list(hub.device_keys.keys()):
-        _add_last_seen(device_id)
+    _sync_last_seen()
 
     entry.async_on_unload(
         async_dispatcher_connect(hass, SIGNAL_DEVICE_APPROVED, _add_last_seen)
     )
     entry.async_on_unload(
-        async_dispatcher_connect(hass, SIGNAL_LAST_SEEN_ENABLED_CHANGED, _on_last_seen_enabled_changed)
+        async_dispatcher_connect(hass, SIGNAL_LAST_SEEN_ENABLED_CHANGED, _sync_last_seen)
     )
+    entry.async_on_unload(async_dispatcher_connect(hass, SIGNAL_DISABLED_DEVICES_CHANGED, _sync_last_seen))
 
 
 class TuxdFleetReasonSensor(FleetProblemsMixin, SensorEntity):
@@ -177,7 +177,7 @@ class TuxdConfiguredDevicesSensor(TuxdHubStatSensor):
 
     @property
     def native_value(self):
-        return len(self.hub.device_keys)
+        return len(enabled_devices(self.hub, self.hub.device_keys))
 
 
 class TuxdOnlineDevicesSensor(TuxdHubStatSensor):
@@ -186,7 +186,7 @@ class TuxdOnlineDevicesSensor(TuxdHubStatSensor):
 
     @property
     def native_value(self):
-        return len(self.hub.devices)
+        return len(enabled_devices(self.hub, self.hub.devices))
 
 
 class TuxdOfflineDevicesSensor(TuxdHubStatSensor):
@@ -194,7 +194,7 @@ class TuxdOfflineDevicesSensor(TuxdHubStatSensor):
         super().__init__(hub, "offline_devices", "TuxD Offline Devices", "mdi:server-network-off")
 
     def _offline_ids(self):
-        return sorted(set(self.hub.device_keys) - set(self.hub.devices))
+        return sorted(set(enabled_devices(self.hub, self.hub.device_keys)) - set(self.hub.devices))
 
     @property
     def native_value(self):
@@ -214,8 +214,8 @@ class TuxdDevicesByVersionSensor(TuxdHubStatSensor):
 
     def _counts(self):
         counts = {}
-        for info in self.hub.devices.values():
-            version = info.get("sw_version") or "unknown"
+        for device_id in enabled_devices(self.hub, self.hub.devices):
+            version = self.hub.devices[device_id].get("sw_version") or "unknown"
             counts[version] = counts.get(version, 0) + 1
         return counts
 
@@ -235,7 +235,7 @@ class TuxdDevicesWithErrorsSensor(TuxdHubStatSensor):
     def _device_ids(self):
         offline_error = getattr(self.hub, "offline_alert", lambda *_a: "")
         return sorted({
-            e.get("device_id") for e in self.hub.entities.values()
+            e.get("device_id") for e in enabled_entities(self.hub).values()
             if e.get("object_id") == "system_error"
             and (e.get("state") == "ON" or offline_error(e.get("device_id"), "error"))
         })
@@ -255,7 +255,7 @@ class TuxdDevicesWithHostUpdatesSensor(TuxdHubStatSensor):
 
     def _device_ids(self):
         return sorted({
-            e.get("device_id") for uid, e in self.hub.entities.items()
+            e.get("device_id") for uid, e in enabled_entities(self.hub).items()
             if e.get("object_id") == "host_update" and _has_update(self.hub, uid)
         })
 
@@ -274,7 +274,7 @@ class TuxdDevicesWithScriptUpdatesSensor(TuxdHubStatSensor):
 
     def _device_ids(self):
         return sorted({
-            e.get("device_id") for uid, e in self.hub.entities.items()
+            e.get("device_id") for uid, e in enabled_entities(self.hub).items()
             if e.get("object_id") == "self_update" and _has_update(self.hub, uid)
         })
 
@@ -293,7 +293,7 @@ class TuxdDevicesWithSmartErrorsSensor(TuxdHubStatSensor):
 
     def _device_ids(self):
         devices = set()
-        for e in self.hub.entities.values():
+        for e in enabled_entities(self.hub).values():
             object_id = e.get("object_id") or ""
             if not (object_id.startswith("disk_") and object_id.endswith("_smart_errors")):
                 continue
@@ -319,7 +319,7 @@ class TuxdDevicesWithDockerErrorsSensor(TuxdHubStatSensor):
 
     def _device_ids(self):
         return sorted({
-            e.get("device_id") for e in self.hub.entities.values()
+            e.get("device_id") for e in enabled_entities(self.hub).values()
             if e.get("object_id") == "docker_containers_error" and e.get("state") == "ON"
         })
 
@@ -347,7 +347,7 @@ class TuxdDevicesWithUnhealthyStacksSensor(TuxdHubStatSensor):
     def _scan(self):
         stacks = {}
         total = 0
-        for e in self.hub.entities.values():
+        for e in enabled_entities(self.hub).values():
             if not self._is_stack_health(e):
                 continue
             total += 1
@@ -390,7 +390,7 @@ class TuxdFleetStackHealthSensor(TuxdHubStatSensor):
 
     def _stacks(self):
         stacks = {}
-        for e in self.hub.entities.values():
+        for e in enabled_entities(self.hub).values():
             if not self.is_stack_health(e.get("object_id")):
                 continue
             health = str(e.get("state") or "").strip().lower()
@@ -430,7 +430,7 @@ class TuxdVmsOverThresholdSensor(TuxdHubStatSensor):
     def _over_values(self):
         threshold = self.hub.thresholds.get(self._object_id, self._default)
         values = {}
-        for device_id in {e.get("device_id") for e in self.hub.entities.values()}:
+        for device_id in {e.get("device_id") for e in enabled_entities(self.hub).values()}:
             value = self.hub.metric_value(device_id, self._object_id)
             if value is not None and value > threshold:
                 values[device_id] = value

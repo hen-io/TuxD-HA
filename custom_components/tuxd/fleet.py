@@ -19,6 +19,16 @@ from .const import (
 _EMPTY = (None, "", "None", "unknown", "unavailable")
 
 
+def enabled_devices(hub, device_ids):
+    disabled = getattr(hub, "disabled_devices", ())
+    return [d for d in device_ids if d not in disabled]
+
+
+def enabled_entities(hub):
+    disabled = getattr(hub, "disabled_devices", ())
+    return {uid: e for uid, e in hub.entities.items() if e.get("device_id") not in disabled}
+
+
 def _offline(hub, device_id, level):
     check = getattr(hub, "offline_alert", None)
     return check(device_id, level) if check else ""
@@ -73,9 +83,10 @@ class FleetProblemsMixin:
             (WARNING_OBJECT_ID, WARNING_REASON_OBJECT_ID) if self.LEVEL == "warning"
             else (ERROR_OBJECT_ID, ERROR_REASON_OBJECT_ID)
         )
-        reasons = {e.get("device_id"): e.get("state") for e in self.hub.entities.values() if e.get("object_id") == reason_oid}
+        entities = enabled_entities(self.hub)
+        reasons = {e.get("device_id"): e.get("state") for e in entities.values() if e.get("object_id") == reason_oid}
         problems = {}
-        for e in self.hub.entities.values():
+        for e in entities.values():
             if e.get("object_id") != flag:
                 continue
             device = e.get("device_id")
@@ -105,7 +116,7 @@ class FleetProblemsMixin:
                     parts.append(over)
             if hit:
                 problems[device] = "; ".join(p for p in parts if p)
-        for device in list(getattr(self.hub, "device_keys", {}) or {}):
+        for device in enabled_devices(self.hub, getattr(self.hub, "device_keys", {}) or {}):
             offline = _offline(self.hub, device, self.LEVEL)
             if offline and self._counts(device, "offline") and self._lasted(self.hub.offline_since(device)):
                 problems[device] = "; ".join(p for p in (offline, problems.get(device)) if p)

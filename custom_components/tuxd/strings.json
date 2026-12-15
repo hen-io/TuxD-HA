@@ -3,11 +3,11 @@
     "step": {
       "user": {
         "title": "Set up TuxD",
-        "description": "TuxD agents will connect directly to this Home Assistant instance instead of through MQTT. This is a *pairing* key, not a permanent credential - paste it into a new agent's tuxd.conf under home-assistant.pairing_key (with tuxd.connection_mode set to \"direct\") to introduce it, then open this integration's Configure button to approve it and issue it its own permanent key. It's reusable - the same key introduces every new device you add from now on, and you can see it again any time on the Configure screen:\n\n`{pairing_key}`\n\nIf you want to invalidate it, use Reconfigure to generate a new one. Devices you've already approved are unaffected by that."
+        "description": "TuxD agents connect straight to this Home Assistant. Adding one takes three steps:\n\n1. Put this in the agent's tuxd.conf (Windows: tuxd-win.conf) - check that the address is one the agent can reach, over https:\n\n{snippet}\n\n2. Start the agent. It shows up under Settings - Repairs, and on this integration's Configure screen, as waiting for approval.\n3. Approve it there. An up-to-date agent then connects by itself - nothing more to paste.\n\nThe pairing key only introduces new agents; each approved agent gets its own key. It is reusable, can be seen again on the Configure screen, and Reconfigure replaces it."
       },
       "reconfigure": {
         "title": "Rotate TuxD pairing key",
-        "description": "This replaces the pairing key used to introduce brand-new devices. Already-approved devices keep their own dedicated keys and are not affected - this only stops anyone still holding the old pairing key from introducing a new device:\n\n`{pairing_key}`"
+        "description": "This replaces the pairing key that introduces new agents. Approved agents keep their own keys and are not affected - this only stops anyone holding the old pairing key from introducing a new agent. New agents then use:\n\n{snippet}"
       }
     },
     "abort": {
@@ -18,10 +18,10 @@
   "options": {
     "step": {
       "init": {
-        "title": "TuxD devices",
-        "description": "Pairing key, for introducing a new device:\n\n`{pairing_key}`\n\n{pending_summary}",
+        "title": "TuxD",
+        "description": "{status}\n\n{pending_summary}\n\nTo add an agent, put this in its tuxd.conf and start it - it then waits here for approval:\n\n{snippet}",
         "menu_options": {
-          "pending": "Review new devices",
+          "pending": "Review new devices (approve / reject)",
           "manage": "Manage approved devices",
           "view_keys": "View device keys",
           "config": "Edit device configuration",
@@ -35,10 +35,10 @@
       },
       "pending": {
         "title": "Review new devices",
-        "description": "These devices presented the pairing key (or their own value - see Trust below) and are waiting for you to confirm they're legitimate before they get their own permanent key and can report data or receive commands. Approve mints a brand new key - paste it into that device's own tuxd.conf. Trust uses the key a device already presented as-is, so it doesn't need to change anything (only offered for a device that presented its own value, not the shared pairing key). Reject dismisses anything you don't recognize.\n\nPairing key, for introducing further new devices:\n\n`{pairing_key}`",
+        "description": "These agents want to connect. Approve the ones you recognise; until then they can't report anything or receive commands.\n\n- **connects by itself**: the agent made its own key and showed the pairing key. Approve accepts that key and the agent connects within a few seconds. The key shown here is also printed by the agent, if you want to compare.\n- **older agent** (or anything else): Approve issues a new key, shown once, to paste into its tuxd.conf.\n\nTrust (only for an agent that offered its own key without the pairing key) accepts that key as it is. Reject removes the request; an agent that keeps trying shows up again.",
         "data": {
-          "approve": "Approve (new key)",
-          "trust": "Trust (use its own key)",
+          "approve": "Approve",
+          "trust": "Trust its own key",
           "reject": "Reject"
         }
       },
@@ -128,12 +128,12 @@
         }
       },
       "no_pending": {
-        "title": "TuxD devices",
-        "description": "No devices are pending approval or approved yet.\n\nPairing key, for introducing a new device:\n\n`{pairing_key}`"
+        "title": "TuxD - add your first agent",
+        "description": "No agents yet. To add one:\n\n1. Put this in the agent's tuxd.conf (Windows: tuxd-win.conf):\n\n{snippet}\n\n2. Start the agent - it appears here, and under Settings - Repairs, as waiting for approval.\n3. Open Configure again and approve it."
       },
       "issued": {
-        "title": "New device keys",
-        "description": "Paste each key into that device's own tuxd.conf under home-assistant.api_key. Shown only once:\n\n{keys}"
+        "title": "Approved",
+        "description": "{summary}"
       },
       "restore_entity_ids": {
         "title": "Restore entity IDs",
@@ -148,6 +148,7 @@
       "key_required": "Pick a device AND enter a key - both are needed to set one manually.",
       "key_collision": "That key is already used by a different device - each device needs its own unique key.",
       "no_devices_selected": "Select at least one device to run the command on.",
+      "nothing_selected": "Pick an agent to approve, trust or reject.",
       "command_required": "Enter a command to run.",
       "password_required": "This device has a password - enter it.",
       "password_incorrect": "Incorrect password.",
@@ -162,21 +163,21 @@
   },
   "issues": {
     "pending_devices": {
-      "title": "TuxD device(s) awaiting approval",
-      "description": "{count} TuxD device(s) presented the pairing key and are waiting for you to confirm they're legitimate before they get their own permanent key and can report data or receive commands. Click Fix to review them.",
+      "title": "TuxD agent(s) waiting for approval",
+      "description": "{count} TuxD agent(s) want to connect. Click Fix to approve the ones you recognise.",
       "fix_flow": {
         "step": {
           "confirm": {
-            "title": "Approve TuxD devices",
-            "description": "These devices presented the pairing key and are waiting for you to confirm they're legitimate before they get their own permanent key and can report data or receive commands. Reject anything you don't recognize.",
+            "title": "Approve TuxD agents",
+            "description": "Approve the agents you recognise; reject anything you don't. An agent marked \"connects by itself\" needs nothing more. An older agent gets a new key, shown once, to paste into its tuxd.conf.",
             "data": {
               "approve": "Approve",
               "reject": "Reject"
             }
           },
           "issued": {
-            "title": "New device keys",
-            "description": "Paste each key into that device's own tuxd.conf under home-assistant.api_key. Shown only once:\n\n{keys}"
+            "title": "Approved",
+            "description": "{summary}"
           }
         }
       }
