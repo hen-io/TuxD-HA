@@ -18,13 +18,19 @@ _KEY = f"{DOMAIN}_pictures"
 _IMAGE_TYPE = re.compile(r"^image/[a-z0-9][a-z0-9.+-]{0,40}$")
 
 
-_BUNDLED = None
+_BUNDLED = frozenset()
+
+
+def _list_bundled():
+    return frozenset(p.relative_to(_IMAGES_DIR).as_posix() for p in _IMAGES_DIR.rglob("*") if p.is_file())
+
+
+async def async_load_bundled(hass):
+    global _BUNDLED
+    _BUNDLED = await hass.async_add_executor_job(_list_bundled)
 
 
 def _bundled():
-    global _BUNDLED
-    if _BUNDLED is None:
-        _BUNDLED = {p.relative_to(_IMAGES_DIR).as_posix() for p in _IMAGES_DIR.rglob("*") if p.is_file()}
     return _BUNDLED
 
 

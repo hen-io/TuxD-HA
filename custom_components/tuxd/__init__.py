@@ -15,7 +15,7 @@ from .config_editor import async_setup_config_editor
 from .const import DOMAIN, HUB_IDENTIFIER, IMAGES_URL_PREFIX, ISSUE_PENDING_DEVICES, PLATFORMS
 from .hub import TuxdHub
 from .live_tty import async_setup_live_tty
-from .picture import TuxdPictureView
+from .picture import TuxdPictureView, async_load_bundled
 from .websocket_view import TuxdWebSocketView
 
 _LOGGER = logging.getLogger(__name__)
@@ -76,6 +76,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             StaticPathConfig(IMAGES_URL_PREFIX, str(images_dir), True)
         ])
         hass.http.register_view(TuxdPictureView(hass))
+        await async_load_bundled(hass)
         hass.data[_IMAGES_KEY] = True
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
