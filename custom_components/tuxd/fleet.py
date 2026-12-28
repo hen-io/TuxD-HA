@@ -26,6 +26,8 @@ def enabled_devices(hub, device_ids):
 
 def enabled_entities(hub):
     disabled = getattr(hub, "disabled_devices", ())
+    if not disabled:
+        return hub.entities
     return {uid: e for uid, e in hub.entities.items() if e.get("device_id") not in disabled}
 
 

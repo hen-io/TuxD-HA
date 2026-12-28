@@ -17,15 +17,21 @@ async def async_setup_entry(hass, entry, async_add_entities):
 class TuxdUpdate(TuxdEntity, UpdateEntity):
     @property
     def _state_json(self):
-        raw = self._entry.get("state")
-        if isinstance(raw, str):
+        entry = self._entry
+        raw = entry.get("state")
+        if not isinstance(raw, str):
+            return None
+        cached = entry.get("_state_json")
+        if cached is None or cached[0] is not raw:
             try:
                 data = json.loads(raw)
-                if isinstance(data, dict):
-                    return data
-            except Exception:
-                pass
-        return None
+            except ValueError:
+                data = None
+            cached = entry["_state_json"] = (raw, data if isinstance(data, dict) else None)
+        return cached[1]
+
+    async def async_update(self):
+        await self.hub.async_check_updates(self._entry.get("device_id"))
 
     @property
     def supported_features(self):

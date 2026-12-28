@@ -162,6 +162,10 @@
     }
   },
   "issues": {
+    "duplicate_agent": {
+      "title": "Two TuxD agents use the name {device}",
+      "description": "Agents named {device} keep taking over each other's connection (seen from {addresses}). Two hosts have the same tuxd.conf (a cloned machine), or one host runs TuxD twice. Give each its own device.name, or stop the extra one. This goes away ten minutes after it stops."
+    },
     "pending_devices": {
       "title": "TuxD agent(s) waiting for approval",
       "description": "{count} TuxD agent(s) want to connect. Click Fix to approve the ones you recognise.",

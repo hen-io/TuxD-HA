@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import functools
 import hashlib
 import json
 import logging
@@ -20,6 +21,7 @@ from .password import hash_password, verify_password
 from .const import (
     DOMAIN,
     HUB_IDENTIFIER,
+    ISSUE_DUPLICATE_AGENT,
     ISSUE_PENDING_DEVICES,
     LAST_SEEN_UPDATE_INTERVAL_DEFAULT,
     ONLINE_TIMEOUT_DEFAULT,
@@ -48,6 +50,7 @@ from .const import (
     WARNING_REASON_OBJECT_ID,
     threshold_sources,
 )
+from .terminal_feed import terminal_feed
 
 _THRESHOLD_OBJECT_IDS = frozenset(oid for row in THRESHOLD_METRICS for oid in threshold_sources(row[0]))
 _REASON_FLAGS = {WARNING_REASON_OBJECT_ID: WARNING_OBJECT_ID, ERROR_REASON_OBJECT_ID: ERROR_OBJECT_ID}
@@ -56,7 +59,28 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def _same_key(a, b):
-    return isinstance(a, str) and isinstance(b, str) and bool(a) and secrets.compare_digest(a, b)
+    return isinstance(a, str) and isinstance(b, str) and bool(a) and secrets.compare_digest(
+        a.encode("utf-8", "surrogatepass"), b.encode("utf-8", "surrogatepass"))
+
+
+_MAX_KEY_LEN = 512
+_MAX_INFO_LEN = 128
+
+
+def _info(value):
+    return str(value)[:_MAX_INFO_LEN] if value else None
+
+
+_STORAGE_LOCK = asyncio.Lock()
+
+
+def _storage(method):
+    @functools.wraps(method)
+    async def locked(self, *args, **kwargs):
+        async with _STORAGE_LOCK:
+            return await method(self, *args, **kwargs)
+    return locked
+
 
 
 def key_fingerprint(key):
@@ -157,6 +181,13 @@ def _is_stats_relevant_object_id(object_id):
 class TuxdHub:
 
     _RECONCILE_SETTLE_SECONDS = 10.0
+    _RECONCILE_QUIET_SECONDS = 5.0
+    _STATS_SECONDS = 1.0
+    _SILENT_SECONDS = 90
+    _UPDATE_CHECK_SECONDS = 30
+    _UPDATE_CHECK_WAIT = 8.0
+    _DUPLICATE_TIMES = 3
+    _DUPLICATE_SECONDS = 600
 
     def __init__(self, hass, entry):
         self.hass = hass
@@ -187,8 +218,16 @@ class TuxdHub:
         self.entities = {}
         self.key_to_unique_ids = {}
         self._device_generation = {}
+        self._last_discovery = {}
         self._tty_sessions = {}
         self._config_requests = {}
+        self.terminal = terminal_feed(hass, self._set_terminal_state)
+        self._update_checks = {}
+        self._takeovers = {}
+        self._logged_failures = set()
+        self._stats_sent = 0.0
+        self._stats_timer = None
+        self._tasks = set()
         self.offline_update_url = ""
 
     async def async_load(self):
@@ -228,38 +267,52 @@ class TuxdHub:
 
 
     def check_auth(self, device_id, presented_key):
-        if not device_id or not presented_key:
+        if not device_id or not isinstance(presented_key, str) or not 1 <= len(presented_key) <= _MAX_KEY_LEN:
             return "rejected"
         known_key = self.device_keys.get(device_id)
         if known_key is not None:
-            return "ok" if secrets.compare_digest(presented_key, known_key) else "rejected"
+            return "ok" if _same_key(presented_key, known_key) else "rejected"
         return "pending"
 
     async def record_pending(self, device_id, hello, presented_key=None):
-        await self._resync()
-        if device_id not in self.pending_devices and len(self.pending_devices) >= _MAX_PENDING_DEVICES:
-            _LOGGER.warning(
-                "TuxD: pending-devices list is full (%d) - ignoring pairing attempt from %s",
-                _MAX_PENDING_DEVICES, device_id,
-            )
+        if self.pending_devices.get(device_id) == self._pending_entry(device_id, hello, presented_key):
             return
+        await self._record_pending(device_id, hello, presented_key)
+
+    @_storage
+    async def _record_pending(self, device_id, hello, presented_key):
+        await self._resync()
+        if device_id in self.device_keys:
+            return
+        entry = self._pending_entry(device_id, hello, presented_key)
+        if device_id not in self.pending_devices and len(self.pending_devices) >= _MAX_PENDING_DEVICES:
+            stranger = next((d for d, p in self.pending_devices.items() if not p.get("paired")), None)
+            if stranger is None or not entry["paired"]:
+                _LOGGER.warning(
+                    "TuxD: pending-devices list is full (%d) - ignoring pairing attempt from %s",
+                    _MAX_PENDING_DEVICES, device_id,
+                )
+                return
+            self.pending_devices.pop(stranger)
+        if self.pending_devices.get(device_id) == entry:
+            return
+        self.pending_devices[device_id] = entry
+        await self._persist()
+        self._sync_pending_issue()
+        _LOGGER.info("TuxD: device %s is awaiting approval", device_id)
+
+    def _pending_entry(self, device_id, hello, presented_key):
         old = self.pending_devices.get(device_id) or {}
         own = bool(presented_key) and not _same_key(presented_key, self.pairing_key)
-        entry = {
-            "model": hello.get("model"),
-            "sw_version": hello.get("sw_version"),
+        return {
+            "model": _info(hello.get("model")),
+            "sw_version": _info(hello.get("sw_version")),
             "presented_key": presented_key,
             "paired": not own or _same_key(hello.get("pairing_key"), self.pairing_key),
             "conflict": bool(old.get("conflict")) or (
                 own and bool(old.get("presented_key")) and old.get("presented_key") != presented_key
                 and not _same_key(old.get("presented_key"), self.pairing_key)),
         }
-        if old == entry:
-            return
-        self.pending_devices[device_id] = entry
-        await self._persist()
-        self._sync_pending_issue()
-        _LOGGER.info("TuxD: device %s is awaiting approval", device_id)
 
     def pending_kind(self, device_id):
         info = self.pending_devices.get(device_id) or {}
@@ -282,6 +335,7 @@ class TuxdHub:
         return (f"{device_id} · {info.get('model') or 'unknown model'} · "
                 f"version {info.get('sw_version') or 'unknown'} · {note}")
 
+    @_storage
     async def approve_device(self, device_id):
         await self._resync()
         if device_id not in self.pending_devices:
@@ -307,13 +361,14 @@ class TuxdHub:
                 joined.append(device_id)
         return issued, joined
 
+    @_storage
     async def trust_device_key(self, device_id):
         await self._resync()
         info = self.pending_devices.get(device_id)
         if not info:
             return None
         presented_key = info.get("presented_key")
-        if not presented_key or presented_key == self.pairing_key:
+        if not presented_key or _same_key(presented_key, self.pairing_key):
             return None
         self.device_keys[device_id] = presented_key
         self.pending_devices.pop(device_id, None)
@@ -324,13 +379,14 @@ class TuxdHub:
         async_dispatcher_send(self.hass, SIGNAL_DEVICE_APPROVED, device_id)
         return presented_key
 
+    @_storage
     async def set_device_key(self, device_id, key):
         await self._resync()
         key = (key or "").strip()
         if not key:
             return False, "empty"
         for other_id, other_key in self.device_keys.items():
-            if other_id != device_id and secrets.compare_digest(other_key, key):
+            if other_id != device_id and _same_key(other_key, key):
                 return False, "collision"
         self.device_keys[device_id] = key
         self.pending_devices.pop(device_id, None)
@@ -341,6 +397,7 @@ class TuxdHub:
         async_dispatcher_send(self.hass, SIGNAL_DEVICE_APPROVED, device_id)
         return True, None
 
+    @_storage
     async def rotate_device_key(self, device_id):
         await self._resync()
         if device_id not in self.device_keys:
@@ -351,6 +408,7 @@ class TuxdHub:
         _LOGGER.info("TuxD: device %s issued a new key", device_id)
         return new_key
 
+    @_storage
     async def reject_device(self, device_id):
         await self._resync()
         if device_id in self.pending_devices:
@@ -373,34 +431,59 @@ class TuxdHub:
         else:
             ir.async_delete_issue(self.hass, DOMAIN, ISSUE_PENDING_DEVICES)
 
+    @_storage
     async def revoke_device(self, device_id):
         await self._resync()
         if device_id in self.device_keys:
             self.device_keys.pop(device_id, None)
             await self._persist()
+            self._close_connection(device_id)
             self._notify_stats_changed()
 
+    def _close_connection(self, device_id):
+        ws = (self.devices.get(device_id) or {}).get("ws")
+        if ws is not None:
+            self._run(ws.close(), f"close {device_id}")
+
+    @_storage
     async def remove_device(self, device_id):
-        await self.revoke_device(device_id)
-        self.device_last_seen.pop(device_id, None)
-        if device_id in self.pending_devices:
-            self.pending_devices.pop(device_id, None)
-            await self._persist()
-            self._sync_pending_issue()
+        await self._resync()
+        self.device_keys.pop(device_id, None)
+        self.pending_devices.pop(device_id, None)
+        for alerts in (self.offline_alerts, self.global_alerts):
+            alerts["devices"].pop(device_id, None)
+        await self._persist()
+        self._sync_pending_issue()
 
-        info = self.devices.pop(device_id, None)
-        if info and info.get("ws") is not None:
-            asyncio.create_task(info["ws"].close())
-
-        stale = [(uid, e.get("domain")) for uid, e in self.entities.items() if e.get("device_id") == device_id]
-        for uid, domain in stale:
-            self.entities.pop(uid, None)
-            if domain:
-                async_dispatcher_send(self.hass, SIGNAL_REMOVE_ENTITY.format(domain=domain), uid)
-        for uids in self.key_to_unique_ids.values():
-            uids.difference_update(uid for uid, _domain in stale)
-
+        self._close_connection(device_id)
+        self.async_device_disconnected(device_id)
+        self._forget_entities([uid for uid, e in self.entities.items() if e.get("device_id") == device_id])
+        for per_device in (self.device_last_seen, self._last_seen_dispatched, self._last_discovery, self._offline,
+                           self._threshold_warnings, self._threshold_warning_since, self._threshold_parts,
+                           self._takeovers, self._update_checks):
+            per_device.pop(device_id, None)
+        self.terminal.forget(device_id)
         self._notify_stats_changed()
+
+    def _forget_entities(self, unique_ids):
+        for uid in unique_ids:
+            entry = self.entities.pop(uid, None)
+            if entry is None:
+                continue
+            self._unindex(uid, entry)
+            if entry.get("domain"):
+                async_dispatcher_send(self.hass, SIGNAL_REMOVE_ENTITY.format(domain=entry["domain"]), uid)
+            if (entry.get("object_id") or "") in _THRESHOLD_OBJECT_IDS:
+                self._refresh_threshold_warning(entry.get("device_id"))
+
+    def _unindex(self, uid, entry):
+        config = entry.get("config") or {}
+        for key in (config.get("state_topic") or config.get("stat_t"), config.get("json_attributes_topic")):
+            uids = self.key_to_unique_ids.get(key)
+            if uids is not None:
+                uids.discard(uid)
+                if not uids:
+                    self.key_to_unique_ids.pop(key, None)
 
     def _touch_last_seen(self, device_id):
         self.device_last_seen[device_id] = dt_util.utcnow()
@@ -412,7 +495,36 @@ class TuxdHub:
         async_dispatcher_send(self.hass, SIGNAL_LAST_SEEN_UPDATE.format(device_id=device_id))
 
     def _notify_stats_changed(self):
+        if self._stats_timer is not None:
+            return
+        left = self._stats_sent + self._STATS_SECONDS - time.monotonic()
+        if left <= 0 or self.hass is None:
+            self._send_stats_changed()
+        else:
+            self._stats_timer = self.hass.loop.call_later(left, self._send_stats_changed)
+
+    def _send_stats_changed(self):
+        self._stats_timer = None
+        self._stats_sent = time.monotonic()
         async_dispatcher_send(self.hass, SIGNAL_HUB_STATS_UPDATE)
+
+    def _run(self, coroutine, name):
+        async def quietly():
+            try:
+                await coroutine
+            except Exception as e:
+                _LOGGER.debug("TuxD: %s: %r", name, e)
+
+        task = asyncio.get_running_loop().create_task(quietly(), name=f"tuxd {name}")
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    def _send(self, device_id, obj):
+        ws = (self.devices.get(device_id) or {}).get("ws")
+        if ws is None:
+            return False
+        self._run(ws.send_str(json.dumps(obj)), f"send to {device_id}")
+        return True
 
     async def _resync(self):
         fresh_store = Store(self.hass, 1, f"{DOMAIN}_{self.entry.entry_id}")
@@ -449,11 +561,9 @@ class TuxdHub:
 
 
     async def async_device_connected(self, device_id, hello):
-        model = hello.get("model")
-        sw_version = hello.get("sw_version")
-        self.devices.setdefault(device_id, {})
-        self.devices[device_id]["sw_version"] = sw_version
-        self.devices[device_id]["model"] = model
+        model = _info(hello.get("model"))
+        sw_version = _info(hello.get("sw_version"))
+        self.devices.setdefault(device_id, {}).update(sw_version=sw_version, model=model, announcing=True)
 
         dev_reg = dr.async_get(self.hass)
         hub_device = dev_reg.async_get_device_by_identifier((DOMAIN, HUB_IDENTIFIER), self.entry.entry_id)
@@ -470,38 +580,45 @@ class TuxdHub:
         self._touch_last_seen(device_id)
 
         self._device_generation[device_id] = self._device_generation.get(device_id, 0) + 1
-        self.hass.async_create_task(
-            self._reconcile_device_entities(device_id, self._device_generation[device_id])
-        )
+        features = hello.get("features")
+        if not (isinstance(features, list) and "discovery_done" in features):
+            self._start_reconcile(device_id)
 
         self.refresh_offline()
         self._notify_stats_changed()
 
+    def _start_reconcile(self, device_id):
+        self.hass.async_create_background_task(
+            self._reconcile_device_entities(device_id, self._device_generation.get(device_id, 0)),
+            f"tuxd reconcile {device_id}",
+        )
+
     async def _reconcile_device_entities(self, device_id, generation):
-        await asyncio.sleep(self._RECONCILE_SETTLE_SECONDS)
-        if self._device_generation.get(device_id) != generation:
+        wait = self._RECONCILE_SETTLE_SECONDS
+        while wait > 0:
+            await asyncio.sleep(wait)
+            if self._device_generation.get(device_id) != generation or device_id not in self.devices:
+                return
+            wait = self._last_discovery.get(device_id, 0.0) + self._RECONCILE_QUIET_SECONDS - time.monotonic()
+        self.devices[device_id]["announcing"] = False
+        confirmed = {
+            uid for uid, e in self.entities.items()
+            if e.get("device_id") == device_id and e.get("_generation") == generation
+        }
+        if not confirmed:
             return
 
         stale = [
-            (uid, e.get("domain")) for uid, e in self.entities.items()
+            uid for uid, e in self.entities.items()
             if e.get("device_id") == device_id and e.get("_generation") != generation
         ]
-        for uid, domain in stale:
-            self.entities.pop(uid, None)
-            if domain:
-                async_dispatcher_send(self.hass, SIGNAL_REMOVE_ENTITY.format(domain=domain), uid)
-        for uids in self.key_to_unique_ids.values():
-            uids.difference_update(uid for uid, _domain in stale)
+        self._forget_entities(stale)
         removed = len(stale)
 
         dev_reg = dr.async_get(self.hass)
         device_entry = dev_reg.async_get_device_by_identifier((DOMAIN, device_id), self.entry.entry_id)
         if device_entry is not None:
             ent_reg = er.async_get(self.hass)
-            confirmed = {
-                uid for uid, e in self.entities.items()
-                if e.get("device_id") == device_id and e.get("_generation") == generation
-            }
             for reg_entry in list(er.async_entries_for_device(ent_reg, device_entry.id, include_disabled_entities=True)):
                 if reg_entry.unique_id not in confirmed:
                     ent_reg.async_remove(reg_entry.entity_id)
@@ -514,25 +631,50 @@ class TuxdHub:
             )
             self._notify_stats_changed()
 
-    def async_set_ws(self, device_id, ws):
+    def async_set_ws(self, device_id, ws, peer=None):
         info = self.devices.setdefault(device_id, {})
-        old_ws = info.get("ws")
-        info["ws"] = ws
+        old_ws, old_peer, heard = info.get("ws"), info.get("peer"), info.get("last_ping", 0.0)
+        info.update(ws=ws, peer=peer)
+        info.pop("last_ping", None)
         if old_ws is not None and old_ws is not ws:
-            self.hass.async_create_task(old_ws.close())
+            self._end_tty_sessions(device_id)
+            self._run(old_ws.close(), f"close the old connection of {device_id}")
+            if time.monotonic() - heard < 15:
+                self._note_takeover(device_id, old_peer, peer)
+
+    def _note_takeover(self, device_id, old_peer, peer):
+        now = time.monotonic()
+        recent = [t for t in self._takeovers.get(device_id, []) if now - t[0] < self._DUPLICATE_SECONDS]
+        recent.append((now, old_peer, peer))
+        self._takeovers[device_id] = recent[-10:]
+        if len(recent) < self._DUPLICATE_TIMES:
+            return
+        addresses = sorted({str(p) for t in recent for p in t[1:] if p})
+        ir.async_create_issue(
+            self.hass, DOMAIN, f"{ISSUE_DUPLICATE_AGENT}_{device_id}",
+            is_fixable=False, severity=ir.IssueSeverity.WARNING, translation_key=ISSUE_DUPLICATE_AGENT,
+            translation_placeholders={"device": device_id, "addresses": ", ".join(addresses) or "?"},
+        )
+
+    def _clear_takeovers(self):
+        now = time.monotonic()
+        for device_id, times in list(self._takeovers.items()):
+            if now - times[-1][0] >= self._DUPLICATE_SECONDS:
+                self._takeovers.pop(device_id)
+                ir.async_delete_issue(self.hass, DOMAIN, f"{ISSUE_DUPLICATE_AGENT}_{device_id}")
 
     async def async_close_connections(self):
-        for info in list(self.devices.values()):
-            ws = info.get("ws")
-            if ws is not None:
-                try:
-                    await ws.close()
-                except Exception:
-                    pass
+        self.terminal.pause()
+        if self._stats_timer is not None:
+            self._stats_timer.cancel()
+            self._stats_timer = None
+        await asyncio.gather(
+            *(info["ws"].close() for info in list(self.devices.values()) if info.get("ws") is not None),
+            return_exceptions=True)
 
     def async_device_disconnected(self, device_id, ws=None):
         current = self.devices.get(device_id, {}).get("ws")
-        if ws is not None and current is not None and current is not ws:
+        if ws is not None and current is not ws:
             return
         self.devices.pop(device_id, None)
         for request_id, request in list(self._config_requests.items()):
@@ -541,11 +683,13 @@ class TuxdHub:
                 if not request["future"].done():
                     request["future"].set_result({"ok": False, "error": "Device disconnected"})
         _LOGGER.info("TuxD device disconnected: %s", device_id)
-        for uid, entry in self.entities.items():
-            if entry.get("device_id") == device_id:
+        for uid, entry in list(self.entities.items()):
+            if entry.get("device_id") == device_id and entry.get("domain") == "button":
                 async_dispatcher_send(self.hass, SIGNAL_STATE_UPDATE.format(unique_id=uid))
         self._notify_stats_changed()
+        self._end_tty_sessions(device_id)
 
+    def _end_tty_sessions(self, device_id):
         for session_id, info in list(self._tty_sessions.items()):
             if info["device_id"] == device_id:
                 self._tty_sessions.pop(session_id, None)
@@ -555,25 +699,28 @@ class TuxdHub:
 
 
     def tty_open(self, device_id, connection, msg_id, cols, rows, password=None):
-        info = self.devices.get(device_id)
-        if not info or "ws" not in info:
+        device_id = self._resolve_device_id(device_id)
+        if device_id is None or "ws" not in self.devices[device_id]:
             return None
         session_id = uuid.uuid4().hex[:12]
         self._tty_sessions[session_id] = {
             "device_id": device_id, "connection": connection, "msg_id": msg_id,
         }
-        ws = info["ws"]
-        payload = {"type": "tty_open", "session": session_id, "cols": cols, "rows": rows}
+        payload = {"type": "tty_open", "session": session_id, **self._tty_size(cols, rows)}
         if password is not None:
             payload["password"] = password
-        asyncio.create_task(ws.send_str(json.dumps(payload)))
+        self._send(device_id, payload)
         return session_id
+
+    @staticmethod
+    def _tty_size(cols, rows):
+        return {"cols": max(2, min(1000, int(cols))), "rows": max(1, min(1000, int(rows)))}
 
     def tty_input(self, session_id, data):
         self._tty_send(session_id, {"type": "tty_input", "session": session_id, "data": data})
 
     def tty_resize(self, session_id, cols, rows):
-        self._tty_send(session_id, {"type": "tty_resize", "session": session_id, "cols": cols, "rows": rows})
+        self._tty_send(session_id, {"type": "tty_resize", "session": session_id, **self._tty_size(cols, rows)})
 
     def tty_close(self, session_id):
         self._tty_send(session_id, {"type": "tty_close", "session": session_id})
@@ -581,12 +728,8 @@ class TuxdHub:
 
     def _tty_send(self, session_id, obj):
         info = self._tty_sessions.get(session_id)
-        if not info:
-            return
-        dev = self.devices.get(info["device_id"])
-        if not dev or "ws" not in dev:
-            return
-        asyncio.create_task(dev["ws"].send_str(json.dumps(obj)))
+        if info:
+            self._send(info["device_id"], obj)
 
     def _handle_tty_data(self, device_id, msg):
         session_id = msg.get("session")
@@ -599,9 +742,10 @@ class TuxdHub:
 
     def _handle_tty_exit(self, device_id, msg):
         session_id = msg.get("session")
-        info = self._tty_sessions.pop(session_id, None)
+        info = self._tty_sessions.get(session_id)
         if not info or info["device_id"] != device_id:
             return
+        self._tty_sessions.pop(session_id, None)
         event = {"type": "tty_exit", "code": msg.get("code", -1)}
         if msg.get("reason"):
             event["reason"] = msg["reason"]
@@ -654,10 +798,26 @@ class TuxdHub:
             return
 
         self._touch_last_seen(device_id)
+        try:
+            await self._handle_message(device_id, msg)
+        except ConnectionError:
+            raise
+        except Exception:
+            failure = (device_id, str(msg.get("type"))[:40])
+            if failure not in self._logged_failures and len(self._logged_failures) < 200:
+                self._logged_failures.add(failure)
+                _LOGGER.exception("TuxD: could not handle a %s message from %s", failure[1], device_id)
 
+    async def _handle_message(self, device_id, msg):
         mtype = msg.get("type")
         if mtype == "discovery":
             self._handle_discovery(device_id, msg)
+        elif mtype == "discovery_done":
+            info = self.devices.get(device_id)
+            if info is not None:
+                info["announcing"] = False
+                if msg.get("complete") is not False:
+                    self._start_reconcile(device_id)
         elif mtype == "discovery_clear":
             self._handle_discovery_clear(device_id, msg)
         elif mtype == "state":
@@ -671,9 +831,10 @@ class TuxdHub:
             if request and request["device_id"] == device_id and not request["future"].done():
                 request["future"].set_result(msg)
         elif mtype == "ping":
-            ws = self.devices.get(device_id, {}).get("ws")
-            if ws is not None:
-                await ws.send_str(json.dumps({"type": "pong"}))
+            info = self.devices.get(device_id) or {}
+            info["last_ping"] = time.monotonic()
+            if info.get("ws") is not None:
+                await info["ws"].send_str('{"type": "pong"}')
 
     def _owns_key(self, device_id, key):
         return key == f"tuxd/{device_id}" or key.startswith(f"tuxd/{device_id}/")
@@ -682,15 +843,18 @@ class TuxdHub:
         domain = msg.get("domain")
         object_id = msg.get("object_id")
         config = msg.get("config") or {}
+        if not isinstance(domain, str) or not isinstance(object_id, str) or not isinstance(config, dict):
+            return
         if not domain or not object_id:
             return
+        self._last_discovery[device_id] = time.monotonic()
         if domain not in PLATFORMS:
             _LOGGER.warning(
                 "TuxD: device %s tried to register unsupported domain %s - ignored",
                 device_id, domain,
             )
             return
-        unique_id = config.get("unique_id") or f"{device_id}_{object_id}"
+        unique_id = str(config.get("unique_id") or f"{device_id}_{object_id}")
         if unique_id != device_id and not unique_id.startswith(f"{device_id}_"):
             _LOGGER.warning(
                 "TuxD: device %s tried to register entity %s outside its own namespace - ignored",
@@ -718,6 +882,9 @@ class TuxdHub:
 
         is_new = existing is None
         entry = self.entities.setdefault(unique_id, {"state": None, "attributes": {}})
+        changed = is_new or entry.get("config") != config
+        if changed and not is_new:
+            self._unindex(unique_id, entry)
         entry["domain"] = domain
         entry["object_id"] = object_id
         entry["device_id"] = device_id
@@ -733,9 +900,9 @@ class TuxdHub:
 
         if is_new:
             async_dispatcher_send(self.hass, SIGNAL_NEW_ENTITY.format(domain=domain), unique_id)
-        else:
+        elif changed or domain == "button":
             async_dispatcher_send(self.hass, SIGNAL_STATE_UPDATE.format(unique_id=unique_id))
-        if _is_stats_relevant_object_id(object_id):
+        if changed and _is_stats_relevant_object_id(object_id):
             self._notify_stats_changed()
 
     def _migrate_enabled_entity_id(self, domain, object_id, unique_id, config):
@@ -767,25 +934,32 @@ class TuxdHub:
             if e.get("domain") == domain and e.get("object_id") == object_id
             and e.get("device_id") == device_id
         ]
-        for uid in stale:
-            self.entities.pop(uid, None)
-            async_dispatcher_send(self.hass, SIGNAL_STATE_UPDATE.format(unique_id=uid))
-            async_dispatcher_send(self.hass, SIGNAL_REMOVE_ENTITY.format(domain=domain), uid)
-        for uids in self.key_to_unique_ids.values():
-            uids.difference_update(stale)
-        if _is_stats_relevant_object_id(object_id):
+        self._forget_entities(stale)
+        if stale and _is_stats_relevant_object_id(object_id):
             self._notify_stats_changed()
 
     def _handle_state(self, device_id, msg):
         key = msg.get("key")
         value = msg.get("value")
-        if not key or not self._owns_key(device_id, key):
+        if not isinstance(key, str) or not self._owns_key(device_id, key):
             _LOGGER.warning(
                 "TuxD: device %s tried to publish state for %s outside its own namespace - ignored",
-                device_id, key,
+                device_id, str(key)[:200],
             )
             return
-        for uid in self.key_to_unique_ids.get(key, ()):
+        if value is not None and not isinstance(value, str):
+            value = json.dumps(value)
+        if key == f"tuxd/{device_id}/terminal_output":
+            repeated = bool((self.devices.get(device_id) or {}).get("announcing"))
+            self.terminal.add(device_id, value or "", repeated=repeated)
+            return
+        self._apply_state(device_id, key, value)
+
+    def _set_terminal_state(self, device_id, line):
+        self._apply_state(device_id, f"tuxd/{device_id}/terminal_output", line)
+
+    def _apply_state(self, device_id, key, value):
+        for uid in tuple(self.key_to_unique_ids.get(key, ())):
             entry = self.entities.get(uid)
             if not entry or entry.get("device_id") != device_id:
                 continue
@@ -793,17 +967,20 @@ class TuxdHub:
             if cfg.get("json_attributes_topic") == key:
                 try:
                     attrs = json.loads(value)
-                except Exception:
-                    attrs = None
-                if attrs is not None:
-                    if entry.get("object_id") in (WARNING_OBJECT_ID, ERROR_OBJECT_ID):
-                        _track_source_since(entry, attrs)
-                    entry["attributes"] = attrs
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(attrs, dict) or attrs == entry.get("attributes"):
+                    continue
+                if entry.get("object_id") in (WARNING_OBJECT_ID, ERROR_OBJECT_ID):
+                    _track_source_since(entry, attrs)
+                entry["attributes"] = attrs
             else:
                 if entry.get("state") is None:
                     entry["changed_at"] = 0.0
                 elif entry.get("state") != value:
                     entry["changed_at"] = time.time()
+                else:
+                    continue
                 entry["state"] = value
             async_dispatcher_send(self.hass, SIGNAL_STATE_UPDATE.format(unique_id=uid))
             flag = _REASON_FLAGS.get(entry.get("object_id"))
@@ -846,9 +1023,14 @@ class TuxdHub:
         return False
 
     async def set_master_password(self, new_password):
-        self.master_password_hash = (
-            await self.hass.async_add_executor_job(hash_password, new_password) if new_password else ""
-        )
+        password_hash = await self.hass.async_add_executor_job(hash_password, new_password) if new_password else ""
+        await self._set_stored(master_password_hash=password_hash)
+
+    @_storage
+    async def _set_stored(self, **values):
+        await self._resync()
+        for name, value in values.items():
+            setattr(self, name, value)
         await self._persist()
 
     def _resolve_device_id(self, device_id):
@@ -886,12 +1068,36 @@ class TuxdHub:
             self._config_requests.pop(request_id, None)
 
     def send_command(self, device_id, key, payload):
-        info = self.devices.get(device_id)
-        if not info or "ws" not in info:
+        if not self._send(device_id, {"type": "command", "key": key, "payload": payload}):
             _LOGGER.warning("TuxD: cannot send command, %s is not connected", device_id)
+
+    async def async_check_updates(self, device_id):
+        now = time.monotonic()
+        asked, task = self._update_checks.get(device_id, (0.0, None))
+        if task is None or now - asked > self._UPDATE_CHECK_SECONDS:
+            if device_id not in self.devices or device_id in self.disabled_devices:
+                return
+            task = self.hass.async_create_background_task(self._check_updates(device_id), f"tuxd update check {device_id}")
+            self._update_checks[device_id] = (now, task)
+        await asyncio.wait([task], timeout=self._UPDATE_CHECK_WAIT)
+
+    async def _check_updates(self, device_id):
+        button = self.entities.get(f"{device_id}_check_all_updates") or {}
+        topic = (button.get("config") or {}).get("command_topic")
+        base = f"tuxd/{device_id}"
+        for key in [topic] if topic else [f"{base}/self_update/check/set", f"{base}/host_update/check/set"]:
+            self._send(device_id, {"type": "command", "key": key, "payload": "PRESS"})
+        if not topic:
+            await asyncio.sleep(3.0)
             return
-        ws = info["ws"]
-        asyncio.create_task(ws.send_str(json.dumps({"type": "command", "key": key, "payload": payload})))
+        busy = self.entities.get(f"{device_id}_system_busy") or {}
+        started = False
+        for tick in range(240):
+            await asyncio.sleep(0.25)
+            on = busy.get("state") == "ON"
+            started = started or on
+            if started and not on or device_id not in self.devices or not started and tick >= 12:
+                return
 
     _FLEET_COMMAND_STAGGER_SECONDS = 2.0
 
@@ -954,7 +1160,9 @@ class TuxdHub:
 
         return renamed, skipped
 
+    @_storage
     async def set_threshold(self, key, value):
+        await self._resync()
         self.thresholds[key] = value
         await self._persist()
         async_dispatcher_send(self.hass, SIGNAL_THRESHOLDS_CHANGED)
@@ -1014,7 +1222,9 @@ class TuxdHub:
     def threshold_warning_since(self, device_id):
         return self._threshold_warning_since.get(device_id, 0.0)
 
+    @_storage
     async def set_global_alerts(self, warning_delay, error_delay, default, devices):
+        await self._resync()
         self.global_alerts = _clean_global_alerts({
             "warning_delay": warning_delay, "error_delay": error_delay, "default": default, "devices": devices,
         })
@@ -1065,16 +1275,33 @@ class TuxdHub:
         if changed:
             self._notify_stats_changed()
 
+    def watch(self):
+        self._close_silent()
+        self._clear_takeovers()
+        self.refresh_offline()
+
+    def _close_silent(self):
+        now = time.monotonic()
+        for device_id, info in list(self.devices.items()):
+            pinged = info.get("last_ping")
+            if pinged is not None and now - pinged > self._SILENT_SECONDS:
+                _LOGGER.info("TuxD: nothing heard from %s for %d s - closing its connection", device_id, now - pinged)
+                self._close_connection(device_id)
+                self.async_device_disconnected(device_id, info.get("ws"))
+
     def _dispatch_problem_entities(self, device_id):
         for object_id in (ERROR_OBJECT_ID, ERROR_REASON_OBJECT_ID, WARNING_OBJECT_ID, WARNING_REASON_OBJECT_ID):
             async_dispatcher_send(self.hass, SIGNAL_STATE_UPDATE.format(unique_id=f"{device_id}_{object_id}"))
 
+    @_storage
     async def set_pairing_key(self, key):
         await self._resync()
         self.pairing_key = str(key)
         await self._persist()
 
+    @_storage
     async def set_offline_alerts(self, default, devices):
+        await self._resync()
         self.offline_alerts = _clean_offline_alerts({"default": default, "devices": devices})
         await self._persist()
         for device_id in list(self._offline):
@@ -1082,22 +1309,18 @@ class TuxdHub:
         self._notify_stats_changed()
 
     async def set_online_timeout(self, value):
-        self.online_timeout = max(10, min(86400, int(value)))
-        await self._persist()
+        await self._set_stored(online_timeout=max(10, min(86400, int(value))))
         async_dispatcher_send(self.hass, SIGNAL_ONLINE_TIMEOUT_CHANGED)
         self.refresh_offline()
 
     async def set_last_seen_update_interval(self, value):
-        self.last_seen_update_interval = max(1, min(3600, int(value)))
-        await self._persist()
+        await self._set_stored(last_seen_update_interval=max(1, min(3600, int(value))))
         async_dispatcher_send(self.hass, SIGNAL_LAST_SEEN_UPDATE_INTERVAL_CHANGED)
 
     async def set_last_seen_enabled(self, enabled):
-        self.last_seen_enabled = bool(enabled)
-        await self._persist()
+        await self._set_stored(last_seen_enabled=bool(enabled))
         async_dispatcher_send(self.hass, SIGNAL_LAST_SEEN_ENABLED_CHANGED)
 
     async def set_online_sensors_enabled(self, enabled):
-        self.online_sensors_enabled = bool(enabled)
-        await self._persist()
+        await self._set_stored(online_sensors_enabled=bool(enabled))
         async_dispatcher_send(self.hass, SIGNAL_ONLINE_SENSORS_ENABLED_CHANGED)

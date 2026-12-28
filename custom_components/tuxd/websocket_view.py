@@ -20,7 +20,7 @@ def _valid_device_id(device_id):
     return not any(ord(c) < 0x20 or ord(c) == 0x7F or c == "/" for c in device_id)
 
 
-_MAX_MSG_SIZE = 256 * 1024
+_MAX_MSG_SIZE = 1024 * 1024
 
 
 class TuxdWebSocketView(HomeAssistantView):
@@ -33,18 +33,19 @@ class TuxdWebSocketView(HomeAssistantView):
         self.hub = hub
 
     async def get(self, request):
-        ws = web.WebSocketResponse(max_msg_size=_MAX_MSG_SIZE)
+        ws = web.WebSocketResponse(max_msg_size=_MAX_MSG_SIZE, compress=False)
         await ws.prepare(request)
         hub = self.hub
 
         device_id = None
         connected = False
         try:
-            hello_raw = await ws.receive_str(timeout=10)
             try:
-                hello = json.loads(hello_raw)
-            except ValueError:
+                hello = json.loads(await ws.receive_str(timeout=10))
+            except (TypeError, ValueError):
                 hello = None
+            if ws.closed:
+                return ws
 
             if not isinstance(hello, dict) or hello.get("type") != "hello":
                 _LOGGER.debug("TuxD: first message on a new connection wasn't a hello - closing")
@@ -75,9 +76,13 @@ class TuxdWebSocketView(HomeAssistantView):
 
             device_id = candidate_id
             await hub.async_device_connected(device_id, hello)
-            hub.async_set_ws(device_id, ws)
+            hub.async_set_ws(device_id, ws, request.remote)
             connected = True
-            await ws.send_str(json.dumps({"type": "hello_ack"}))
+            await ws.send_str(json.dumps({
+                "type": "hello_ack",
+                "max_message": _MAX_MSG_SIZE,
+                "terminal_feed": True,
+            }))
 
             async for msg in ws:
                 if msg.type == WSMsgType.TEXT:

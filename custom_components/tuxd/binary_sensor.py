@@ -96,7 +96,6 @@ class TuxdOnlineBinarySensor(BinarySensorEntity):
     _attr_device_class = "connectivity"
     _attr_icon = "mdi:lan-connect"
     _attr_should_poll = True
-    _attr_scan_interval = 30
 
     def __init__(self, hub, device_id):
         self.hub = hub
@@ -118,9 +117,6 @@ class TuxdOnlineBinarySensor(BinarySensorEntity):
     @property
     def device_info(self):
         return DeviceInfo(identifiers={(DOMAIN, HUB_IDENTIFIER)})
-
-    async def async_update(self):
-        self.async_write_ha_state()
 
     async def async_added_to_hass(self):
         self.async_on_remove(

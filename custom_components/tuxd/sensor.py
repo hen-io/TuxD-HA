@@ -1,4 +1,4 @@
-from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
+from homeassistant.components.sensor import RestoreSensor, SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.core import callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
@@ -122,6 +122,7 @@ class TuxdSensor(TuxdEntity, SensorEntity):
                     float(value)
                 except ValueError:
                     return None
+            return value[:255]
         return value
 
     def _is_numeric(self):
@@ -452,7 +453,7 @@ class TuxdVmsOverThresholdSensor(TuxdHubStatSensor):
         )
 
 
-class TuxdLastSeenSensor(SensorEntity):
+class TuxdLastSeenSensor(RestoreSensor):
 
     _attr_should_poll = False
     _attr_has_entity_name = False
@@ -465,10 +466,11 @@ class TuxdLastSeenSensor(SensorEntity):
         self._device_id = device_id
         self._attr_unique_id = f"{DOMAIN}_{device_id}_last_seen"
         self._attr_name = f"{device_id} Last Seen"
+        self._before_restart = None
 
     @property
     def native_value(self):
-        return self.hub.device_last_seen.get(self._device_id)
+        return self.hub.device_last_seen.get(self._device_id) or self._before_restart
 
     @property
     def available(self):
@@ -479,6 +481,8 @@ class TuxdLastSeenSensor(SensorEntity):
         return DeviceInfo(identifiers={(DOMAIN, HUB_IDENTIFIER)})
 
     async def async_added_to_hass(self):
+        stored = await self.async_get_last_sensor_data()
+        self._before_restart = stored.native_value if stored else None
         self.async_on_remove(
             async_dispatcher_connect(
                 self.hass,

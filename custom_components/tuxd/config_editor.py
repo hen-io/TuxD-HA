@@ -3,8 +3,11 @@ import asyncio
 
 import voluptuous as vol
 
+from homeassistant.auth.permissions.const import POLICY_READ
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import Unauthorized
+from homeassistant.helpers import entity_registry as er
 
 from .const import DOMAIN
 
@@ -70,6 +73,28 @@ async def _send_one(hub, device_id, msg, password):
     return await hub.async_device_request(device_id, "terminal", msg["command"], password=password)
 
 
+@websocket_api.websocket_command({
+    vol.Required("type"): "tuxd/terminal/follow",
+    vol.Required("entity_id"): str,
+})
+@callback
+def _terminal_follow(hass, connection, msg):
+    entity_id = msg["entity_id"]
+    if not connection.user.permissions.check_entity(entity_id, POLICY_READ):
+        raise Unauthorized(entity_id=entity_id)
+    hub = _hub(hass)
+    entry = er.async_get(hass).async_get(entity_id)
+    suffix = "_terminal_output"
+    if hub is None or entry is None or entry.platform != DOMAIN or not str(entry.unique_id).endswith(suffix):
+        connection.send_error(msg["id"], "not_found", f"{entity_id} is not the terminal of a TuxD agent")
+        return
+    connection.send_result(msg["id"])
+    connection.subscriptions[msg["id"]] = hub.terminal.follow(
+        entry.unique_id[:-len(suffix)],
+        lambda event: connection.send_message(websocket_api.event_message(msg["id"], event)),
+    )
+
+
 @websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "tuxd/terminal/send_multi",
@@ -101,4 +126,5 @@ def async_setup_config_editor(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, _get)
     websocket_api.async_register_command(hass, _set)
     websocket_api.async_register_command(hass, _terminal_send)
+    websocket_api.async_register_command(hass, _terminal_follow)
     websocket_api.async_register_command(hass, _terminal_send_multi)

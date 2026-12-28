@@ -35,6 +35,7 @@ HUB_IDENTIFIER = "hub"
 CONF_PAIRING_KEY = "pairing_key"
 
 ISSUE_PENDING_DEVICES = "pending_devices"
+ISSUE_DUPLICATE_AGENT = "duplicate_agent"
 
 SIGNAL_NEW_ENTITY = "tuxd_new_entity_{domain}"
 SIGNAL_REMOVE_ENTITY = "tuxd_remove_entity_{domain}"
@@ -88,7 +89,7 @@ ALERT_CATEGORIES = tuple(
     ("stacks", "Stacks (TugBoat, Docker)"),
     ("services", "Services (systemd, Windows)"),
     ("guests", "Proxmox guests"),
-    ("disk", "Root storage full"),
+    ("disk", "Disks (root storage full, a failing drive)"),
     ("agent", "Agent problems (anything else the agent reports)"),
 )
 _SOURCE_CATEGORIES = {
@@ -98,6 +99,7 @@ _SOURCE_CATEGORIES = {
     "windows_services": "services",
     "proxmox_guests": "guests",
     "root_full": "disk",
+    "disk_failing": "disk",
 }
 
 

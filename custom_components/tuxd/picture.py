@@ -2,6 +2,7 @@ import base64
 import hashlib
 import mimetypes
 import re
+from functools import lru_cache
 from pathlib import Path
 
 from aiohttp import web
@@ -28,6 +29,7 @@ def _list_bundled():
 async def async_load_bundled(hass):
     global _BUNDLED
     _BUNDLED = await hass.async_add_executor_job(_list_bundled)
+    _key.cache_clear()
 
 
 def _bundled():
@@ -41,13 +43,20 @@ def _store(hass):
 _DATA_URI = re.compile(r"^data:(image/[a-z0-9][a-z0-9.+-]{0,40});base64,([A-Za-z0-9+/=]+)$")
 
 
+@lru_cache(maxsize=512)
+def _key(source):
+    if not source.startswith("https://") and source not in _bundled() and not _DATA_URI.match(source):
+        return None
+    return hashlib.sha1(source.encode("utf-8", "replace")).hexdigest()[:16]
+
+
 def picture_url(hass, source):
     if not source or hass is None:
         return None
     source = str(source)
-    if not source.startswith("https://") and source not in _bundled() and not _DATA_URI.match(source):
+    key = _key(source)
+    if key is None:
         return None
-    key = hashlib.sha1(source.encode()).hexdigest()[:16]
     _store(hass)["sources"][key] = source
     return f"{URL_PREFIX}/{key}"
 
@@ -104,4 +113,8 @@ class TuxdPictureView(HomeAssistantView):
 
     @staticmethod
     def _reply(body):
-        return web.Response(body=body, content_type="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
+        return web.Response(body=body, content_type="image/svg+xml", headers={
+            "Cache-Control": "public, max-age=86400",
+            "Content-Security-Policy": "default-src 'none'; img-src data:; sandbox",
+            "X-Content-Type-Options": "nosniff",
+        })

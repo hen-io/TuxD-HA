@@ -32,7 +32,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = hub
     @callback
     def _check_offline(_now):
-        hub.refresh_offline()
+        hub.watch()
 
     entry.async_on_unload(async_track_time_interval(hass, _check_offline, timedelta(seconds=15)))
 
